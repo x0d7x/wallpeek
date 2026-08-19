@@ -49,13 +49,14 @@ func loadImageCmd(imgPath string, index, termW, termH int) tea.Cmd {
 }
 
 type model struct {
-	imgs     []string
-	cur      int
-	w, h     int
-	status   string
-	ready    bool
-	loading  bool
-	imgPanel string
+	imgs          []string
+	cur           int
+	w, h          int
+	status        string
+	ready         bool
+	loading       bool
+	imgPanel      string
+	pendingDelete bool
 }
 
 func (m model) Init() tea.Cmd { return nil }
@@ -83,7 +84,50 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func handleKeys(m model, k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch k.String() {
+	key := k.String()
+
+	// If we're in the delete-confirmation state, handle only confirm/cancel keys
+	if m.pendingDelete {
+		switch key {
+		case "y", "enter":
+			if len(m.imgs) == 0 {
+				m.pendingDelete = false
+				m.status = "No image to delete"
+				return m, nil
+			}
+			toDel := m.imgs[m.cur]
+			if err := moveToTrash(toDel); err != nil {
+				m.pendingDelete = false
+				m.status = "Error deleting: " + err.Error()
+				return m, nil
+			}
+			// remove from slice
+			m.imgs = append(m.imgs[:m.cur], m.imgs[m.cur+1:]...)
+			// adjust current index
+			if m.cur >= len(m.imgs) && m.cur > 0 {
+				m.cur--
+			}
+			m.pendingDelete = false
+			if len(m.imgs) == 0 {
+				m.loading = false
+				m.imgPanel = ""
+				m.status = "Deleted → " + filepath.Base(toDel) + "  |  No images remaining"
+				return m, nil
+			}
+			m.loading = true
+			m.status = "Deleted → " + filepath.Base(toDel)
+			return m, tea.Batch(tea.ClearScreen, loadImageCmd(m.imgs[m.cur], m.cur, m.w, m.h))
+		case "n", "esc":
+			m.pendingDelete = false
+			m.status = "Delete canceled"
+			return m, nil
+		default:
+			// ignore other keys while waiting for confirmation
+			return m, nil
+		}
+	}
+
+	switch key {
 	case "q", "esc", "ctrl+c":
 		return m, tea.Quit
 	case "l", "right":
@@ -106,8 +150,18 @@ func handleKeys(m model, k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(tea.ClearScreen, loadImageCmd(m.imgs[m.cur], m.cur, m.w, m.h))
 		}
 	case "s", "enter":
-		setWallpaper(m.imgs[m.cur])
-		m.status = "Wallpaper set → " + filepath.Base(m.imgs[m.cur])
+		if len(m.imgs) > 0 {
+			setWallpaper(m.imgs[m.cur])
+			m.status = "Wallpaper set → " + filepath.Base(m.imgs[m.cur])
+		}
+	case "d":
+		if len(m.imgs) == 0 {
+			m.status = "No image to delete"
+			return m, nil
+		}
+		m.pendingDelete = true
+		m.status = fmt.Sprintf("Delete %s?  y/Enter confirm  n/Esc cancel", filepath.Base(m.imgs[m.cur]))
+		return m, nil
 	}
 	return m, nil
 }
@@ -131,9 +185,13 @@ func (m model) View() string {
 	if m.status != "" {
 		sb.WriteString(m.status)
 	} else {
-		sb.WriteString(fmt.Sprintf("[%d/%d] %s", m.cur+1, len(m.imgs), filepath.Base(m.imgs[m.cur])))
+		if len(m.imgs) > 0 {
+			sb.WriteString(fmt.Sprintf("[%d/%d] %s", m.cur+1, len(m.imgs), filepath.Base(m.imgs[m.cur])))
+		} else {
+			sb.WriteString("No images")
+		}
 	}
-	sb.WriteString("  |  h/j ←  l/k →  r rand  s set  q quit")
+	sb.WriteString("  |  h/j ←  l/k →  r rand  s set  d delete  q quit")
 
 	status := lipgloss.NewStyle().Width(m.w).Height(statH).Padding(1, 2).Render(sb.String())
 	return top + status
@@ -265,5 +323,57 @@ func setWallpaper(path string) {
 
 	if err := cmd.Run(); err != nil {
 		fmt.Println(err)
+	}
+}
+
+// moveToTrash attempts to move the given file to the system trash using common tools,
+// falling back to an app-specific trash directory in the user's home if none are available.
+func moveToTrash(path string) error {
+	switch runtime.GOOS {
+	case "darwin":
+		// Using Finder via AppleScript to move to Trash
+		cmd := exec.Command("osascript", "-e", fmt.Sprintf(`tell application "Finder" to delete POSIX file "%s"`, path))
+		return cmd.Run()
+	case "linux":
+		// prefer gio (glib), then trash-put (trash-cli), otherwise move to XDG trash location
+		if _, err := exec.LookPath("gio"); err == nil {
+			return exec.Command("gio", "trash", path).Run()
+		}
+		if _, err := exec.LookPath("trash-put"); err == nil {
+			return exec.Command("trash-put", path).Run()
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		trashDir := filepath.Join(home, ".local", "share", "Trash", "files")
+		if err := os.MkdirAll(trashDir, 0o700); err != nil {
+			return err
+		}
+		dest := filepath.Join(trashDir, filepath.Base(path))
+		return os.Rename(path, dest)
+	case "windows":
+		// No reliable cross-platform CLI here; fall back to app-specific trash directory
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		trashDir := filepath.Join(home, "wallpeek_trash")
+		if err := os.MkdirAll(trashDir, 0o700); err != nil {
+			return err
+		}
+		dest := filepath.Join(trashDir, filepath.Base(path))
+		return os.Rename(path, dest)
+	default:
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		trashDir := filepath.Join(home, ".wallpeek_trash")
+		if err := os.MkdirAll(trashDir, 0o700); err != nil {
+			return err
+		}
+		dest := filepath.Join(trashDir, filepath.Base(path))
+		return os.Rename(path, dest)
 	}
 }
